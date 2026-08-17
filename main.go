@@ -10,9 +10,10 @@ import (
 	"io"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/go-compressions/lzfse"
 )
 
 func main() {
@@ -305,11 +306,8 @@ func extractRAWDData(csiData []byte, offset int, outDir string, idx int, name st
 
 	// If flags indicate compression, decompress
 	if flags != 0 {
-		lzfseBin := findLZFSEBinary()
-		if lzfseBin != "" {
-			if dec, err := decompressLZFSE(lzfseBin, rawData); err == nil {
-				rawData = dec
-			}
+		if dec, err := lzfse.Decompress(rawData); err == nil {
+			rawData = dec
 		}
 	}
 
@@ -396,16 +394,11 @@ func extractMLECImage(csiData []byte, offset int, outDir string, idx int, name s
 	rawLen := binary.LittleEndian.Uint32(csiData[offset+12 : offset+16])
 	_ = flags
 
-	lzfseBin := findLZFSEBinary()
-	if lzfseBin == "" {
-		return fmt.Errorf("lzfse binary not found; build _tools/lzfse first")
-	}
-
 	rawData := csiData[offset+16 : offset+16+int(rawLen)]
 
 	switch compType {
 	case 8: // palette-img
-		return extractPaletteImage(rawData, lzfseBin, outDir, idx, name, csi)
+		return extractPaletteImage(rawData, outDir, idx, name, csi)
 	case 11: // deepmap2
 		dm2Start := bytes.Index(rawData, []byte("dmp2"))
 		if dm2Start < 0 {
@@ -423,8 +416,8 @@ func extractMLECImage(csiData []byte, offset int, outDir string, idx int, name s
 	}
 }
 
-func extractPaletteImage(compressed []byte, lzfseBin string, outDir string, idx int, name string, csi *CSIHeader) error {
-	decompressed, err := decompressLZFSE(lzfseBin, compressed)
+func extractPaletteImage(compressed []byte, outDir string, idx int, name string, csi *CSIHeader) error {
+	decompressed, err := lzfse.Decompress(compressed)
 	if err != nil {
 		return fmt.Errorf("palette lzfse decompress: %w", err)
 	}
@@ -478,13 +471,8 @@ func extractDm2Image(csiData []byte, dm2Offset int, outDir string, idx int, name
 
 	payload := csiData[dm2Offset+header.HeaderSize():]
 
-	lzfseBin := findLZFSEBinary()
-	if lzfseBin == "" {
-		return fmt.Errorf("lzfse binary not found; build _tools/lzfse first")
-	}
-
 	decompressor := func(data []byte, tryLZVN bool) ([]byte, error) {
-		return decompressLZFSE(lzfseBin, data)
+		return lzfse.Decompress(data)
 	}
 
 	// dmp2 payload may have size-prefixed LZFSE streams for banded images.
@@ -499,7 +487,7 @@ func extractDm2Image(csiData []byte, dm2Offset int, outDir string, idx int, name
 	if firstStreamSize > 0 && firstStreamSize < uint32(len(payload)) && 4+int(firstStreamSize) <= len(payload) {
 		// Check if stream data starts with bvx2 magic
 		if string(payload[4:8]) == "bvx2" || string(payload[4:8]) == "bvxn" || string(payload[4:8]) == "bvx-" {
-			return extractBandedStreams(csiData, dm2Offset, payload, header, lzfseBin, outDir, idx, name)
+			return extractBandedStreams(csiData, dm2Offset, payload, header, outDir, idx, name)
 		}
 	}
 
@@ -513,14 +501,14 @@ func extractDm2Image(csiData []byte, dm2Offset int, outDir string, idx int, name
 	return writePNG(outPath, int(header.Width), int(header.Height), rgba)
 }
 
-func extractBandedStreams(csiData []byte, dm2Offset int, payload []byte, firstHeader *Dm2Header, lzfseBin string, outDir string, idx int, name string) error {
+func extractBandedStreams(csiData []byte, dm2Offset int, payload []byte, firstHeader *Dm2Header, outDir string, idx int, name string) error {
 	type band struct {
 		header  *Dm2Header
 		payload []byte
 	}
 
 	decompressor := func(data []byte, tryLZVN bool) ([]byte, error) {
-		return decompressLZFSE(lzfseBin, data)
+		return lzfse.Decompress(data)
 	}
 
 	var bands []band
@@ -610,58 +598,6 @@ func extractBandedStreams(csiData []byte, dm2Offset int, payload []byte, firstHe
 
 	outPath := filepath.Join(outDir, fmt.Sprintf("%03d_%s.png", idx, sanitizeFilename(name)))
 	return writePNG(outPath, width, totalHeight, allRGBA)
-}
-
-func findLZFSEBinary() string {
-	// Try absolute path next to executable first
-	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		for _, name := range []string{"lzfse.exe", "lzfse"} {
-			p := filepath.Join(dir, name)
-			if _, err := os.Stat(p); err == nil {
-				return p
-			}
-		}
-	}
-	// Try working directory
-	for _, name := range []string{"lzfse.exe", "lzfse"} {
-		if _, err := os.Stat(name); err == nil {
-			abs, _ := filepath.Abs(name)
-			return abs
-		}
-	}
-	// Try PATH
-	if p, err := exec.LookPath("lzfse"); err == nil {
-		return p
-	}
-	return ""
-}
-
-func decompressLZFSE(lzfseBin string, data []byte) ([]byte, error) {
-	// Write to temp file
-	tmpIn, err := os.CreateTemp("", "lzfse_in_*.lzfse")
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(tmpIn.Name())
-	tmpIn.Write(data)
-	tmpIn.Close()
-
-	tmpOut, err := os.CreateTemp("", "lzfse_out_*.raw")
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(tmpOut.Name())
-	tmpOut.Close()
-
-	cmd := exec.Command(lzfseBin, "-decode", "-i", tmpIn.Name(), "-o", tmpOut.Name())
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("lzfse: %v: %s", err, stderr.String())
-	}
-
-	return os.ReadFile(tmpOut.Name())
 }
 
 func writePNG(path string, width, height int, rgba []byte) error {
